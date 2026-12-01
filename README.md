@@ -5,13 +5,14 @@ Incluye frontend en React, backend en Spring Boot y base de datos MySQL en Docke
 
 ## Requisitos
 
+- Windows 10/11 para los scripts `iniciar.cmd`/`detener.cmd` (el backend y el frontend también se pueden levantar a mano en Linux o macOS).
 - JDK 17
 - Node.js 20 o superior
 - Docker Desktop encendido
 
 ## Inicio rápido (Windows)
 
-Doble clic en **`iniciar.cmd`** (o ejecuta `.\iniciar.ps1`). El script:
+Doble clic en **`iniciar.cmd`** (o ejecuta `powershell -ExecutionPolicy Bypass -File .\iniciar.ps1`). El script:
 
 1. Crea `.env` si no existe.
 2. Levanta MySQL y espera a que esté `healthy`.
@@ -19,7 +20,13 @@ Doble clic en **`iniciar.cmd`** (o ejecuta `.\iniciar.ps1`). El script:
 4. Inicia el backend y el frontend en ventanas separadas.
 5. Abre `http://localhost:5173` en el navegador.
 
-Para detener todo usa **`detener.cmd`** (o `.\detener.ps1`): no borra los datos.
+Para detener todo usa **`detener.cmd`** (o `powershell -ExecutionPolicy Bypass -File .\detener.ps1`): no borra los datos.
+
+El script comprueba Java 17+, Node 20+, Docker Desktop y que los puertos `3306`, `8080`, `8081` y
+`5173` estén libres. Si algo falta o está ocupado, se detiene y muestra qué revisar.
+
+> Si `.\iniciar.ps1` falla con "la ejecución de scripts está deshabilitada", usa `iniciar.cmd`:
+> ese archivo ya aplica `-ExecutionPolicy Bypass`.
 
 La primera vez puede tardar más porque Maven y npm descargan dependencias.
 
@@ -165,6 +172,8 @@ El retiro en el local **no cobra envío**; el backend recalcula precios, descuen
 
 - [Documento de integración](docs/integracion/documento-integracion.md)
 - [ERS final](docs/ers/ERS-Canela-y-Miel.md)
+- [Ejemplos JSON para Swagger](docs/api/ejemplos-swagger.md)
+- [Prompt para revisar Adminer y Swagger](docs/prompt-adminer-swagger.md)
 - [Manual de usuario](docs/Manual-de-usuario-Canela-y-Miel.docx) (capturas por actualizar)
 - Reporte de cobertura de testing: pendiente (lo prepara la otra integrante).
 
