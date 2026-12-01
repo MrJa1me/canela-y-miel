@@ -18,3 +18,4 @@ base/
 .vscode/
 .DS_Store
 Thumbs.db
+docs/prompt-adminer-swagger.md
