@@ -5,21 +5,38 @@ $ErrorActionPreference = "Stop"
 $raiz = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $raiz
 
+$carpetaRun = Join-Path $raiz ".run"
+$logBackend = Join-Path $carpetaRun "backend.log"
+$logFrontend = Join-Path $carpetaRun "frontend.log"
+
 function Fallar($mensaje) {
     Write-Host $mensaje -ForegroundColor Red
     exit 1
 }
 
-function Esperar-Url($url, $intentos = 60) {
+# Muestra las ultimas lineas de un log para poder ver el error sin abrir nada.
+function Mostrar-Log($ruta, $lineas = 40) {
+    if (-not (Test-Path $ruta)) { return }
+    Write-Host ""
+    Write-Host "Ultimas lineas de ${ruta}:" -ForegroundColor DarkGray
+    Get-Content $ruta -Tail $lineas -ErrorAction SilentlyContinue
+    Write-Host ""
+}
+
+# Espera a que una URL responda. Si el proceso que la sirve termina, corta de inmediato
+# en vez de seguir esperando hasta el final.
+function Esperar-Servicio($url, $proceso, $intentos = 90) {
     for ($i = 0; $i -lt $intentos; $i++) {
+        if ($proceso -and $proceso.HasExited) { return "detenido" }
         try {
             Invoke-WebRequest -UseBasicParsing $url -TimeoutSec 2 | Out-Null
-            return $true
+            return "ok"
         } catch {
             Start-Sleep -Seconds 2
         }
     }
-    return $false
+    if ($proceso -and $proceso.HasExited) { return "detenido" }
+    return "tiempo"
 }
 
 # Lee una clave del .env sin ejecutar su contenido.
@@ -52,6 +69,69 @@ function Version-Java($texto) {
         return $mayor
     }
     return 0
+}
+
+function Escapar-SQL($valor) {
+    return $valor.Replace('\', '\\').Replace("'", "\'")
+}
+
+# Ejecuta SQL dentro del contenedor MySQL usando MYSQL_PWD (la clave no queda en el .env de Windows).
+function Ejecutar-MySQL($usuario, $clave, $base, $sql) {
+    $ErrorActionPreference = "Continue"
+    $argumentos = @(
+        "exec", "-e", "MYSQL_PWD=$clave", "canela-mysql",
+        "mysql", "--host=127.0.0.1", "--user=$usuario"
+    )
+    if ($base) { $argumentos += "--database=$base" }
+    $argumentos += "--execute=$sql"
+    $salida = & docker @argumentos 2>&1
+    $codigo = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    return @{ Codigo = $codigo; Salida = (($salida | ForEach-Object { "$_" }) -join "`n") }
+}
+
+function Probar-MySQL($usuario, $clave, $base) {
+    if (-not $usuario) { return $false }
+    $resultado = Ejecutar-MySQL $usuario $clave $base "SELECT 1"
+    return ($resultado.Codigo -eq 0)
+}
+
+# El volumen de MySQL conserva la clave con la que se creo la primera vez. Si despues
+# se edito el .env, el backend recibe "Access denied". Aqui se comprueba la clave del
+# .env y, si no coincide, se corrige con la clave de root sin borrar los datos.
+function Asegurar-MySQL($usuario, $clave, $base) {
+    if (Probar-MySQL $usuario $clave $base) { return $true }
+
+    $root = Leer-Env "MYSQL_ROOT_PASSWORD" ""
+    if (-not $root) { return $false }
+    if (-not (Probar-MySQL "root" $root "")) {
+        Write-Host "La clave de root del .env tampoco coincide con la guardada en el volumen." -ForegroundColor Yellow
+        return $false
+    }
+
+    $u = Escapar-SQL $usuario
+    $p = Escapar-SQL $clave
+    $b = Escapar-SQL $base
+    $sql = "CREATE DATABASE IF NOT EXISTS ``$b`` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" +
+        " CREATE USER IF NOT EXISTS '$u'@'%' IDENTIFIED BY '$p';" +
+        " ALTER USER '$u'@'%' IDENTIFIED BY '$p';" +
+        " GRANT ALL PRIVILEGES ON ``$b``.* TO '$u'@'%';" +
+        " FLUSH PRIVILEGES;"
+
+    $resultado = Ejecutar-MySQL "root" $root "" $sql
+    if ($resultado.Codigo -ne 0) {
+        Write-Host $resultado.Salida -ForegroundColor DarkGray
+        return $false
+    }
+    return (Probar-MySQL $usuario $clave $base)
+}
+
+# Detiene el arbol completo de un proceso lanzado por este script (cmd -> maven/java, cmd -> node).
+function Detener-Proceso($proceso) {
+    if (-not $proceso -or $proceso.HasExited) { return }
+    $ErrorActionPreference = "Continue"
+    & taskkill /PID $proceso.Id /T /F *> $null
+    $ErrorActionPreference = "Stop"
 }
 
 Write-Host "== Canela & Miel ==" -ForegroundColor Yellow
@@ -155,7 +235,7 @@ if ($jwt.Length -lt 32) {
 }
 
 if ((Leer-Env "MYSQL_PASSWORD" "") -ne (Leer-Env "DB_PASSWORD" "")) {
-    Write-Host "Aviso: MYSQL_PASSWORD y DB_PASSWORD no coinciden. El backend no podra conectarse a MySQL." -ForegroundColor Yellow
+    Write-Host "Aviso: MYSQL_PASSWORD y DB_PASSWORD no coinciden. El backend usara DB_PASSWORD." -ForegroundColor Yellow
 }
 
 $puertoBackend = 0
@@ -172,7 +252,7 @@ if (-not (Test-Path "frontend\package.json")) {
 }
 
 if (Puerto-Ocupado $puertoBackend) {
-    Fallar "El puerto $puertoBackend ya esta ocupado. Cierra el proceso que lo usa o cambia SERVER_PORT en .env."
+    Fallar "El puerto $puertoBackend ya esta ocupado. Cierra el proceso que lo usa (o ejecuta detener.cmd) o cambia SERVER_PORT en .env."
 }
 if (Puerto-Ocupado $puertoFrontend) {
     Fallar "El puerto $puertoFrontend ya esta ocupado. Cierra el proceso que lo usa (o ejecuta detener.cmd)."
@@ -206,6 +286,41 @@ if (-not $mysqlListo) {
     Fallar "Si el volumen es de una instalacion anterior, usa el .env original o elimina el volumen con 'docker compose down -v' (borra los datos)."
 }
 
+# Comprueba que las claves del .env sirvan de verdad. El volumen guarda la clave de la
+# primera inicializacion: si el .env cambio despues, aqui se corrigen sin perder datos.
+Write-Host "Comprobando las claves de MySQL..." -ForegroundColor Cyan
+$dbUsuario = Leer-Env "DB_USER" ""
+$dbClave = Leer-Env "DB_PASSWORD" ""
+$dbBase = Leer-Env "MYSQL_DATABASE" "canela_miel"
+if ((Leer-Env "DB_URL" "") -match '/([^/?]+)(\?|$)') { $dbBase = $Matches[1] }
+
+$dbOkAntes = Probar-MySQL $dbUsuario $dbClave $dbBase
+if (-not $dbOkAntes) {
+    Write-Host "La clave de MySQL no coincide con el .env. Intentando sincronizarla (los datos se conservan)..." -ForegroundColor Yellow
+}
+if (-not (Asegurar-MySQL $dbUsuario $dbClave $dbBase)) {
+    Fallar @"
+No se pudo conectar a MySQL con DB_USER/DB_PASSWORD del .env y tampoco se pudo corregir
+la clave con MYSQL_ROOT_PASSWORD. El volumen de MySQL conserva las claves de la primera vez
+que se creo (no cambian al editar .env).
+
+Opciones:
+  1) Pon en .env las claves originales del volumen y vuelve a ejecutar.
+  2) Recrea la base con:  docker compose down -v
+     (esto BORRA los datos: la app creara de nuevo usuarios y datos de demostracion).
+"@
+}
+if (-not $dbOkAntes) {
+    Write-Host "Claves de MySQL sincronizadas con el .env." -ForegroundColor Green
+}
+
+# Adminer usa MYSQL_USER/MYSQL_PASSWORD: si son distintos, tambien se dejan listos.
+$mysqlUsuario = Leer-Env "MYSQL_USER" ""
+$mysqlClave = Leer-Env "MYSQL_PASSWORD" ""
+if ($mysqlUsuario -and ($mysqlUsuario -ne $dbUsuario -or $mysqlClave -ne $dbClave)) {
+    Asegurar-MySQL $mysqlUsuario $mysqlClave $dbBase | Out-Null
+}
+
 # Si node_modules se copio de otro PC puede estar incompleto: se comprueba el ejecutable de Vite.
 if (-not (Test-Path "frontend\node_modules\.bin\vite.cmd")) {
     Write-Host "Instalando dependencias del frontend (solo la primera vez)..." -ForegroundColor Cyan
@@ -220,30 +335,55 @@ if (-not (Test-Path "frontend\node_modules\.bin\vite.cmd")) {
     }
 }
 
-Write-Host "Iniciando backend en otra ventana..." -ForegroundColor Cyan
-Start-Process powershell -WorkingDirectory (Join-Path $raiz "backend") -ArgumentList @(
-    "-NoProfile",
-    "-NoExit",
-    "-Command",
-    ".\mvnw.cmd spring-boot:run"
-)
+# Los servicios se lanzan con la salida a archivos de log y ventanas ocultas. Asi no se
+# quedan bloqueados escribiendo en la consola y, si algo falla, el error queda a la vista.
+New-Item -ItemType Directory -Force $carpetaRun | Out-Null
+Remove-Item $logBackend, $logFrontend -ErrorAction SilentlyContinue
 
-if (-not (Esperar-Url "http://localhost:$puertoBackend/api/v1/productos" 120)) {
-    Fallar "El backend no respondio en http://localhost:$puertoBackend. Revisa su ventana."
+$lanzadorBackend = Join-Path $carpetaRun "backend.cmd"
+@(
+    "@echo off",
+    'cd /d "%~dp0..\backend"',
+    'call .\mvnw.cmd spring-boot:run > "%~dp0backend.log" 2>&1'
+) | Set-Content -Path $lanzadorBackend -Encoding ASCII
+
+$lanzadorFrontend = Join-Path $carpetaRun "frontend.cmd"
+$lineaViteApi = 'set "VITE_API_URL=http://localhost:' + $puertoBackend + '/api/v1"'
+$lineaViteDev = 'call npm.cmd run dev -- --port ' + $puertoFrontend + ' --strictPort > "%~dp0frontend.log" 2>&1'
+@(
+    "@echo off",
+    'cd /d "%~dp0..\frontend"',
+    $lineaViteApi,
+    $lineaViteDev
+) | Set-Content -Path $lanzadorFrontend -Encoding ASCII
+
+Write-Host "Iniciando backend..." -ForegroundColor Cyan
+$procesoBackend = Start-Process -FilePath $lanzadorBackend -WorkingDirectory $raiz -WindowStyle Hidden -PassThru
+$estadoBackend = Esperar-Servicio "http://localhost:$puertoBackend/api/v1/productos" $procesoBackend 150
+if ($estadoBackend -ne "ok") {
+    Mostrar-Log $logBackend
+    Detener-Proceso $procesoBackend
+    if (Test-Path $logBackend) {
+        $textoLog = Get-Content $logBackend -Raw -ErrorAction SilentlyContinue
+        if ($textoLog -match "Access denied") {
+            Fallar "El backend no pudo entrar a MySQL (Access denied). Revisa DB_USER/DB_PASSWORD en .env y ejecuta de nuevo el script."
+        }
+        if ($textoLog -match "Port $puertoBackend was already in use|Web server failed to start") {
+            Fallar "El puerto $puertoBackend estaba ocupado cuando arranco el backend. Ejecuta detener.cmd y vuelve a intentar."
+        }
+    }
+    Fallar "El backend no respondio en http://localhost:$puertoBackend. El detalle esta en $logBackend."
 }
 
-Write-Host "Iniciando frontend en otra ventana..." -ForegroundColor Cyan
-# Si SERVER_PORT cambia, el frontend apunta al puerto correcto.
-$env:VITE_API_URL = "http://localhost:$puertoBackend/api/v1"
-Start-Process powershell -WorkingDirectory (Join-Path $raiz "frontend") -ArgumentList @(
-    "-NoProfile",
-    "-NoExit",
-    "-Command",
-    "npm.cmd run dev -- --port $puertoFrontend --strictPort"
-)
-
-if (-not (Esperar-Url "http://localhost:$puertoFrontend" 90)) {
-    Fallar "El frontend no respondio en http://localhost:$puertoFrontend. Revisa su ventana."
+Write-Host "Iniciando frontend..." -ForegroundColor Cyan
+# Si SERVER_PORT cambia, el lanzador ya apunta el frontend al puerto correcto.
+$procesoFrontend = Start-Process -FilePath $lanzadorFrontend -WorkingDirectory $raiz -WindowStyle Hidden -PassThru
+$estadoFrontend = Esperar-Servicio "http://localhost:$puertoFrontend" $procesoFrontend 90
+if ($estadoFrontend -ne "ok") {
+    Mostrar-Log $logFrontend
+    Detener-Proceso $procesoFrontend
+    Detener-Proceso $procesoBackend
+    Fallar "El frontend no respondio en http://localhost:$puertoFrontend. El detalle esta en $logFrontend."
 }
 
 Start-Process "http://localhost:$puertoFrontend"
@@ -256,4 +396,9 @@ Write-Host "  Swagger: http://localhost:$puertoBackend/swagger-ui.html"
 Write-Host "  Adminer: http://localhost:8081"
 Write-Host ""
 Write-Host "Usuarios: admin@canelaymiel.cl / Admin1234  y  cliente@canelaymiel.cl / Cliente1234"
+Write-Host ""
+Write-Host "Backend y frontend quedan en segundo plano. Para ver sus mensajes:" -ForegroundColor DarkGray
+Write-Host "  Get-Content .run\backend.log -Wait" -ForegroundColor DarkGray
+Write-Host "  Get-Content .run\frontend.log -Wait" -ForegroundColor DarkGray
+Write-Host "Para detener todo usa detener.cmd." -ForegroundColor DarkGray
 exit 0
